@@ -1,71 +1,75 @@
--- УНИВЕРСАЛЬНЫЙ ФОНОВЫЙ ТРИГГЕРБОТ
--- Работает по принципу сканирования изменения цвета в центре экрана
-
+-- НАСТРОЙКИ (Меняйте через блокнот)
 local CONFIG = {
     enabled = true,
-    delay = 50,          -- Задержка перед выстрелом (в миллисекундах)
-    trigger_color = {r = 255, g = 0, b = 0}, -- Цвет, на который реагирует (например, красный силуэт врага)
-    tolerance = 30       -- Погрешность в оттенках цвета
+    delay = 60,               -- Задержка перед выстрелом (в миллисекундах)
+    trigger_color = 0xFF0000, -- HEX-код цвета врага в ESP (в данном случае Чисто Красный)
+    tolerance = 40,           -- Погрешность цвета (если моделька с тенями)
+    key = 0x06                -- Кнопка активации (0x06 — MOUSE5, 0x12 — ALT)
 }
 
--- Инициализация системных библиотек, которые всегда есть в Windows/Lua環境
-local ffi = require("ffi")
-ffi.cdef[[
-    short GetAsyncKeyState(int vKey);
-    void mouse_event(unsigned long dwFlags, unsigned long dx, unsigned long dy, unsigned long dwData, unsigned long dwExtraInfo);
-    unsigned long GetDC(void* hWnd);
-    unsigned long GetPixel(unsigned long hdc, int x, int y);
-    int ReleaseDC(void* hWnd, unsigned long hdc);
-    int GetSystemMetrics(int nIndex);
-]]
+-- Проверяем, как софт назвал глобальный FFI
+local native_ffi = ffi or ffi_bind or enigma_ffi
 
-local user32 = ffi.load("user32")
-local gdi32 = ffi.load("gdi32")
-
--- Получаем разрешение экрана
-local screen_x = user32.GetSystemMetrics(0) / 2
-local screen_y = user32.GetSystemMetrics(1) / 2
-
-local last_shot = 0
-
--- Функция клика мыши (имитация нажатия ЛКМ на уровне Windows)
-local function click_mouse()
-    user32.mouse_event(0x0002, 0, 0, 0, 0) -- Нажать ЛКМ
-    os.execute("choice /t 1 /d y /n > nul") -- Микро-задержка средствами OS
-    user32.mouse_event(0x0004, 0, 0, 0, 0) -- Отпустить ЛКМ
+if native_ffi then
+    -- Если FFI доступен глобально, объявляем функции Windows напрямую через него
+    native_ffi.cdef[[
+        short GetAsyncKeyState(int vKey);
+        void mouse_event(unsigned long dwFlags, unsigned long dx, unsigned long dy, unsigned long dwData, unsigned long dwExtraInfo);
+        unsigned long GetDC(void* hWnd);
+        unsigned long GetPixel(unsigned long hdc, int x, int y);
+        int ReleaseDC(void* hWnd, unsigned long hdc);
+        int GetSystemMetrics(int nIndex);
+    ]]
 end
 
--- Главная функция, которая должна работать в бесконечном цикле софта
-local function main_loop()
-    if not CONFIG.enabled then return end
+local last_shot_time = 0
 
-    -- Проверяем зажатие кнопки MOUSE5 (код 0x06) или смените на свою
-    -- 0x12 - это ALT, 0x10 - SHIFT, 0x06 - боковая мыши
-    if user32.GetAsyncKeyState(0x06) ~= 0 then
+local function trigger_logic()
+    if not CONFIG.enabled or not native_ffi then return end
+
+    -- Проверка удержания кнопки мыши/клавиатуры
+    if native_ffi.C.GetAsyncKeyState(CONFIG.key) ~= 0 then
         
-        local hdc = user32.GetDC(nil)
-        local pixel = gdi32.GetPixel(hdc, screen_x, screen_y)
-        user32.ReleaseDC(nil, hdc)
+        -- Высчитываем центр экрана динамически
+        local screen_w = native_ffi.C.GetSystemMetrics(0) / 2
+        local screen_h = native_ffi.C.GetSystemMetrics(1) / 2
 
-        -- Извлекаем RGB из полученного пикселя
-        local r = bit.band(pixel, 0x000000FF)
-        local g = bit.band(bit.rshift(pixel, 8), 0x000000FF)
-        local b = bit.band(bit.rshift(pixel, 16), 0x000000FF)
+        -- Захватываем контекст экрана и берем цвет центрального пикселя
+        local hdc = native_ffi.C.GetDC(nil)
+        local pixel = native_ffi.C.GetPixel(hdc, screen_w, screen_h)
+        native_ffi.C.ReleaseDC(nil, hdc)
 
-        -- Проверяем совпадение цвета с цветом противника (нужно включить заливку или обводку врагов в чите)
-        if math.abs(r - CONFIG.trigger_color.r) <= CONFIG.tolerance and
-           math.abs(g - CONFIG.trigger_color.g) <= CONFIG.tolerance and
-           math.abs(b - CONFIG.trigger_color.b) <= CONFIG.tolerance then
+        -- Делим пиксель на RGB компоненты
+        local r = bit.band(pixel, 0xFF)
+        local g = bit.band(bit.rshift(pixel, 8), 0xFF)
+        local b = bit.band(bit.rshift(pixel, 16), 0xFF)
+
+        -- Целевые цвета из конфига
+        local target_r = bit.band(bit.rshift(CONFIG.trigger_color, 16), 0xFF)
+        local target_g = bit.band(bit.rshift(CONFIG.trigger_color, 8), 0xFF)
+        local target_b = bit.band(CONFIG.trigger_color, 0xFF)
+
+        -- Сравниваем, совпадает ли цвет в прицеле с цветом модельки
+        if math.abs(r - target_r) <= CONFIG.tolerance and
+           math.abs(g - target_g) <= CONFIG.tolerance and
+           math.abs(b - target_b) <= CONFIG.tolerance then
             
-            -- Проверка задержки
-            if os.clock() - last_shot > (CONFIG.delay / 1000) then
-                click_mouse()
-                last_shot = os.clock()
+            -- Проверка задержки перед выстрелом
+            local current_time = os.clock() * 1000
+            if current_time - last_shot_time > CONFIG.delay then
+                -- Эмуляция клика мышки (0x0002 - зажать, 0x0004 - отпустить)
+                native_ffi.C.mouse_event(0x0002, 0, 0, 0, 0)
+                native_ffi.C.mouse_event(0x0004, 0, 0, 0, 0)
+                last_shot_time = current_time
             end
         end
     end
 end
 
--- Регистрируем функцию в самый базовый доступный колбэк отрисовки кадра
--- "frame", "paint" или "present" есть в любом чите без исключения
-callbacks.register("paint", main_loop)
+-- Регистрируем функцию в базовый поток отрисовки
+if callbacks and callbacks.register then
+    callbacks.register("paint", trigger_logic)
+else
+    -- Если колбэки софта называются по-другому
+    render.register(trigger_logic)
+end
